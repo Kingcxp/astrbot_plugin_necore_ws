@@ -1,0 +1,47 @@
+{
+  "websockets_json": {
+    "description": "WebSocket 连接列表 JSON",
+    "type": "text",
+    "editor_mode": true,
+    "editor_language": "json",
+    "obvious_hint": true,
+    "hint": "配置为 JSON 数组。url 通常写到 /necore/bots/ws/updates，插件默认会自动追加 /{identifier}；如果 url 中包含 {identifier}，插件会替换该占位符。",
+    "default": "[\n  {\n    \"name\": \"main\",\n    \"url\": \"ws://127.0.0.1:5173/necore/bots/ws/updates\",\n    \"token\": \"bot_xxx\",\n    \"identifier\": \"astrbot-main\",\n    \"enabled\": true,\n    \"append_identifier\": true,\n    \"heartbeat_interval_seconds\": 30\n  }\n]"
+  },
+  "connect_on_start": {
+    "description": "插件加载后自动连接",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，插件重载或 AstrBot 启动时会自动连接 enabled=true 的 WebSocket。"
+  },
+  "heartbeat_interval_seconds": {
+    "description": "默认心跳间隔秒数",
+    "type": "int",
+    "default": 30,
+    "hint": "每隔多少秒向 necore 后端发送一次 {type: heartbeat}。单个连接可以在 websockets_json 中覆盖。"
+  },
+  "reconnect_interval_seconds": {
+    "description": "断线重连间隔秒数",
+    "type": "int",
+    "default": 10,
+    "hint": "WebSocket 异常断开后，插件等待多少秒再重连。"
+  },
+  "notify_connection_changes": {
+    "description": "向订阅会话推送连接/断线状态",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后，WebSocket 连接成功或异常断开时，也会向订阅该来源的会话推送提示。"
+  },
+  "include_raw_json_for_unknown_events": {
+    "description": "未知事件附带原始 JSON",
+    "type": "bool",
+    "default": false,
+    "hint": "调试用。开启后，非 article_updated 事件会在通知中附带截断后的原始 JSON。"
+  },
+  "subscription_store_path": {
+    "description": "订阅状态持久化文件路径",
+    "type": "string",
+    "default": "",
+    "hint": "通常留空即可。留空时保存到 AstrBot data/plugin_data/astrbot_plugin_necore_ws/subscriptions.json。也可以填写绝对路径或目录路径。"
+  }
+}
