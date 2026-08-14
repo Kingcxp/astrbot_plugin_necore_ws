@@ -6,7 +6,7 @@
     "editor_language": "json",
     "obvious_hint": true,
     "hint": "配置为 JSON 数组。url 通常写到 /necore/bots/ws/updates，插件默认会自动追加 /{identifier}；如果 url 中包含 {identifier}，插件会替换该占位符。",
-    "default": "[\n  {\n    \"name\": \"main\",\n    \"url\": \"ws://127.0.0.1:5173/necore/bots/ws/updates\",\n    \"token\": \"bot_xxx\",\n    \"identifier\": \"astrbot-main\",\n    \"enabled\": true,\n    \"append_identifier\": true,\n    \"heartbeat_interval_seconds\": 30\n  }\n]"
+    "default": "[\n  {\n    \"name\": \"main\",\n    \"url\": \"wss://nmo.net.cn/necore/bots/ws/updates\",\n    \"token\": \"bot_xxx\",\n    \"identifier\": \"astrbot-main\",\n    \"enabled\": true,\n    \"append_identifier\": true,\n    \"heartbeat_interval_seconds\": 30\n  }\n]"
   },
   "connect_on_start": {
     "description": "插件加载后自动连接",
@@ -21,22 +21,34 @@
     "hint": "每隔多少秒向 necore 后端发送一次 {type: heartbeat}。单个连接可以在 websockets_json 中覆盖。"
   },
   "reconnect_interval_seconds": {
-    "description": "断线重连间隔秒数",
+    "description": "断线重连初始间隔秒数",
     "type": "int",
-    "default": 10,
-    "hint": "WebSocket 异常断开后，插件等待多少秒再重连。"
+    "default": 5,
+    "hint": "断线后按指数退避重连：5s -> 10s -> 20s ... 直到上限（reconnect_max_interval_seconds），并加入随机抖动避免重连风暴。"
+  },
+  "reconnect_max_interval_seconds": {
+    "description": "重连间隔上限秒数",
+    "type": "int",
+    "default": 120,
+    "hint": "指数退避的最大重连间隔。"
   },
   "notify_connection_changes": {
     "description": "向订阅会话推送连接/断线状态",
     "type": "bool",
     "default": false,
-    "hint": "开启后，WebSocket 连接成功或异常断开时，也会向订阅该来源的会话推送提示。"
+    "hint": "开启后，WebSocket 连接成功或异常断开时推送提示；同一来源 60 秒内最多推送一次，避免断连抖动刷屏。"
+  },
+  "website_base_url": {
+    "description": "官网地址（用于推送消息中的跳转链接）",
+    "type": "string",
+    "default": "https://nmo.net.cn",
+    "hint": "推送文章/服务器消息时会拼接出可点击链接，如 https://nmo.net.cn/news/detail/{id}。"
   },
   "include_raw_json_for_unknown_events": {
     "description": "未知事件附带原始 JSON",
     "type": "bool",
     "default": false,
-    "hint": "调试用。开启后，非 article_updated 事件会在通知中附带截断后的原始 JSON。"
+    "hint": "调试用。开启后，非 article_updated / server_updated 事件会在通知中附带截断后的原始 JSON。"
   },
   "subscription_store_path": {
     "description": "订阅状态持久化文件路径",

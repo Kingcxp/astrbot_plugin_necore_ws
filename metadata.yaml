@@ -1,7 +1,7 @@
 name: astrbot_plugin_necore_ws
 display_name: necore WebSocket 更新推送
-desc: 连接 necore /bots WebSocket，将内容更新推送到订阅的 QQ 群聊或私聊。
-version: 0.1.1
+desc: 连接 necore /bots WebSocket，将官网内容更新（新文章、服务器动态）推送到订阅的 QQ 群聊或私聊。
+version: 0.2.0
 author: Kingcq
 repo: ""
 short_desc: 将 necore 更新通过 AstrBot 主动推送到 QQ。

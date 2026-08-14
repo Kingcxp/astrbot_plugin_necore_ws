@@ -1,20 +1,23 @@
 """AstrBot plugin: bridge necore /bots WebSocket updates to QQ/OneBot chats.
 
 Commands:
-  /necorebot help
-  /necorebot sub on [source|all]
-  /necorebot sub off [source|all]
-  /necorebot sub status
-  /necorebot subscribers
-  /necorebot status
-  /necorebot connect <source|all>
-  /necorebot disconnect <source|all>
-  /necorebot reload
+  /necorebot sub on|off [source|all]   订阅/退订当前会话
+  /necorebot sub status               查看当前会话订阅
+  /necorebot subscribers              查看所有订阅会话
+  /necorebot status                   查看连接状态
+  /necorebot connect|disconnect <source|all>
+  /necorebot reload                   重载配置
+  /necorebot store                    查看持久化文件位置
+
+设计约定：
+- 群内命令与推送只输出必要信息；完整细节写 AstrBot 控制台（logger）。
+- WebSocket 采用指数退避 + 抖动重连，配合后端服务端 ping 保持连接稳定。
 """
 
 import asyncio
 import contextlib
 import json
+import random
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -30,6 +33,16 @@ from astrbot.api.star import Context, Star
 PLUGIN_NAME = "astrbot_plugin_necore_ws"
 STORE_FILENAME = "subscriptions.json"
 STORE_VERSION = 1
+
+# 相邻两次连接状态通知的最小间隔（秒），防止断连抖动刷屏。
+MIN_STATE_NOTIFY_INTERVAL = 60.0
+
+CATEGORY_NAMES = {
+    "activity": "活动",
+    "information": "资讯",
+    "notice": "公告",
+    "magazine": "社刊",
+}
 
 
 def now_text() -> str:
@@ -100,6 +113,7 @@ class NecoreWebSocketBridge(Star):
         self.store_path = self._resolve_store_path()
         self._migrate_legacy_store()
         self.store = self._load_store()
+        self._last_state_notify: Dict[str, float] = {}
         logger.info(f"[necorebot] subscription store: {self.store_path}")
         self._sync_runtimes_from_config()
         asyncio.create_task(self._auto_start())
@@ -145,7 +159,8 @@ class NecoreWebSocketBridge(Star):
     @filter.permission_type(filter.PermissionType.ADMIN)
     @necorebot.command("status")
     async def cmd_status(self, event: AstrMessageEvent):
-        """查看所有 WebSocket 配置和连接状态。"""
+        """查看所有 WebSocket 连接状态（群内摘要，详情在控制台）。"""
+        self._log_status_detail()
         yield event.plain_result(self._status_text())
 
     @filter.permission_type(filter.PermissionType.ADMIN)
@@ -171,8 +186,9 @@ class NecoreWebSocketBridge(Star):
     async def cmd_reload(self, event: AstrMessageEvent):
         """重新读取插件配置并同步 WebSocket 连接。"""
         await self._reload_runtimes()
-        yield event.plain_result("✅ 已重新读取 necorebot 配置，并同步连接任务。\n\n" + self._status_text())
-        
+        self._log_status_detail()
+        yield event.plain_result("✅ 已重新读取配置并同步连接。\n\n" + self._status_text())
+
     @filter.permission_type(filter.PermissionType.ADMIN)
     @necorebot.command("store")
     async def cmd_store(self, event: AstrMessageEvent):
@@ -181,12 +197,9 @@ class NecoreWebSocketBridge(Star):
         enabled_count = len([rec for rec in subscriptions.values() if rec.get("enabled")])
 
         lines = [
-            "💾 necorebot 订阅持久化状态",
-            "━━━━━━━━━━━━",
-            f"存储文件：{self.store_path}",
-            f"文件存在：{'是' if self.store_path.exists() else '否'}",
-            f"订阅记录：{len(subscriptions)}",
-            f"启用订阅：{enabled_count}",
+            "💾 订阅持久化",
+            f"文件：{self.store_path}",
+            f"订阅记录：{len(subscriptions)}（启用 {enabled_count}）",
         ]
 
         yield event.plain_result("\n".join(lines))
@@ -196,12 +209,8 @@ class NecoreWebSocketBridge(Star):
     def _resolve_store_path(self) -> Path:
         """
         订阅状态必须保存到 AstrBot data 目录，而不是插件目录。
-        默认路径：
-          data/plugin_data/astrbot_plugin_necore_ws/subscriptions.json
-
+        默认路径：data/plugin_data/astrbot_plugin_necore_ws/subscriptions.json
         如果配置了 subscription_store_path，则优先使用该路径。
-        - 如果填的是目录：保存为 <目录>/subscriptions.json
-        - 如果填的是 .json 文件：直接使用该文件
         """
         configured = str(self._get_config_value("subscription_store_path", "") or "").strip()
 
@@ -218,11 +227,6 @@ class NecoreWebSocketBridge(Star):
         return store_dir / STORE_FILENAME
 
     def _resolve_astrbot_data_dir(self) -> Path:
-        """
-        尽量定位 AstrBot 的 data 目录。
-        正常情况下使用 AstrBot 自带的 get_astrbot_data_path。
-        如果旧版没有这个函数，就从当前文件路径和工作目录兜底推断。
-        """
         try:
             from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
@@ -234,7 +238,6 @@ class NecoreWebSocketBridge(Star):
 
         current_file = Path(__file__).resolve()
 
-        # 常见安装路径：data/plugins/astrbot_plugin_necore_ws/main.py
         for parent in current_file.parents:
             if parent.name == "plugins" and parent.parent.name == "data":
                 return parent.parent
@@ -244,20 +247,12 @@ class NecoreWebSocketBridge(Star):
                 candidate.mkdir(parents=True, exist_ok=True)
                 return candidate
 
-        # 最后兜底：当前工作目录下的 data。
-        # 注意这里仍然不是插件自身目录，重装插件时一般不会被覆盖。
         fallback = Path.cwd() / "data"
         fallback.mkdir(parents=True, exist_ok=True)
         return fallback
 
     def _legacy_store_paths(self) -> List[Path]:
-        """
-        兼容之前版本可能写入的位置。
-        如果你之前的订阅文件在插件目录 data/subscriptions.json，
-        新版本第一次启动时会自动迁移到 data/plugin_data/...。
-        """
         plugin_dir = Path(__file__).resolve().parent
-
         return [
             plugin_dir / "data" / STORE_FILENAME,
             plugin_dir / STORE_FILENAME,
@@ -422,7 +417,11 @@ class NecoreWebSocketBridge(Star):
 
     @property
     def reconnect_interval_seconds(self) -> int:
-        return as_int(self._get_config_value("reconnect_interval_seconds", 10), 10, minimum=3)
+        return as_int(self._get_config_value("reconnect_interval_seconds", 5), 5, minimum=3)
+
+    @property
+    def reconnect_max_interval_seconds(self) -> int:
+        return as_int(self._get_config_value("reconnect_max_interval_seconds", 120), 120, minimum=10)
 
     @property
     def connect_on_start(self) -> bool:
@@ -435,6 +434,10 @@ class NecoreWebSocketBridge(Star):
     @property
     def include_raw_json_for_unknown_events(self) -> bool:
         return as_bool(self._get_config_value("include_raw_json_for_unknown_events", False), False)
+
+    @property
+    def website_base_url(self) -> str:
+        return str(self._get_config_value("website_base_url", "https://nmo.net.cn") or "https://nmo.net.cn").rstrip("/")
 
     def _sync_runtimes_from_config(self) -> None:
         sources = self._parse_sources()
@@ -549,7 +552,6 @@ class NecoreWebSocketBridge(Star):
                 current_sources.append(source)
         else:
             if not current_sources:
-                # 原本订阅全部时，关闭某个来源 => 变成订阅除了它以外的来源。
                 current_sources = [name for name in source_names if name != source]
             else:
                 current_sources = [name for name in current_sources if name != source]
@@ -568,20 +570,11 @@ class NecoreWebSocketBridge(Star):
         origin = event.unified_msg_origin
         record = self._get_subscriptions().get(origin)
         if not record or not record.get("enabled"):
-            body = f"📭 当前会话未订阅 necore 更新。\n会话：{self._origin_label(event)}"
+            body = f"📭 当前会话未订阅。\n会话：{self._origin_label(event)}"
         else:
             sources = record.get("sources") or []
             source_text = "全部来源" if not sources else "、".join(sources)
-            body = "\n".join(
-                [
-                    "📬 当前会话订阅状态",
-                    "━━━━━━━━━━━━",
-                    f"会话：{record.get('label') or self._origin_label(event)}",
-                    f"状态：已订阅",
-                    f"来源：{source_text}",
-                    f"更新时间：{record.get('updated_at', '-')}",
-                ]
-            )
+            body = f"📬 已订阅\n会话：{record.get('label') or self._origin_label(event)}\n来源：{source_text}"
         return f"{prefix}\n\n{body}" if prefix else body
 
     def _all_subscribers_text(self) -> str:
@@ -590,11 +583,11 @@ class NecoreWebSocketBridge(Star):
         if not enabled_items:
             return "📭 当前没有启用中的订阅会话。"
 
-        lines = ["📬 necore 更新订阅会话", "━━━━━━━━━━━━"]
+        lines = ["📬 订阅会话"]
         for index, (_origin, rec) in enumerate(enabled_items, start=1):
             sources = rec.get("sources") or []
             source_text = "全部来源" if not sources else "、".join(sources)
-            lines.append(f"{index}. {rec.get('label', '未知会话')}｜{source_text}｜{rec.get('updated_at', '-')}")
+            lines.append(f"{index}. {rec.get('label', '未知会话')}｜{source_text}")
         return "\n".join(lines)
 
     def _sub_usage(self) -> str:
@@ -627,7 +620,7 @@ class NecoreWebSocketBridge(Star):
         for name in names:
             ok, msg = await self._start_source(name, manual=manual)
             results.append(("✅" if ok else "ℹ️") + f" {name}: {msg}")
-        return "\n".join(["🔌 WebSocket 连接操作", "━━━━━━━━━━━━", *results])
+        return "\n".join(results)
 
     async def _start_source(self, name: str, manual: bool) -> tuple[bool, str]:
         runtime = self.runtimes.get(name)
@@ -636,7 +629,7 @@ class NecoreWebSocketBridge(Star):
         if not runtime.config.get("enabled", True):
             return False, "配置中已禁用"
         if runtime.is_task_alive():
-            return False, f"已经在运行，当前状态：{runtime.status}"
+            return False, f"已在运行（{runtime.status}）"
 
         runtime.manual_stopped = False if manual else runtime.manual_stopped
         runtime.stop_event = asyncio.Event()
@@ -652,7 +645,7 @@ class NecoreWebSocketBridge(Star):
         for name in names:
             ok, msg = await self._stop_source(name, manual=manual)
             results.append(("✅" if ok else "ℹ️") + f" {name}: {msg}")
-        return "\n".join(["⛔ WebSocket 断开操作", "━━━━━━━━━━━━", *results])
+        return "\n".join(results)
 
     async def _stop_source(self, name: str, manual: bool) -> tuple[bool, str]:
         runtime = self.runtimes.get(name)
@@ -687,7 +680,16 @@ class NecoreWebSocketBridge(Star):
 
         return url
 
+    def _reconnect_delay(self, attempt: int) -> float:
+        """指数退避 + 抖动：5s -> 10s -> 20s -> ... -> 上限 120s。"""
+        base = self.reconnect_interval_seconds
+        cap = self.reconnect_max_interval_seconds
+        delay = min(base * (2 ** (attempt - 1)), cap)
+        jitter = delay * 0.2 * (random.random() * 2 - 1)
+        return max(3.0, delay + jitter)
+
     async def _connection_loop(self, runtime: WebSocketRuntime) -> None:
+        attempt = 0
         while runtime.stop_event and not runtime.stop_event.is_set():
             runtime.status = "connecting"
             runtime.last_error = ""
@@ -699,14 +701,22 @@ class NecoreWebSocketBridge(Star):
                 if token:
                     headers["Authorization"] = f"Bearer {token}"
 
-                async with session.ws_connect(ws_url, headers=headers, heartbeat=None, autoping=True, timeout=15) as ws:
+                # heartbeat=20：aiohttp 协议级 PING 帧，维持 TCP/NAT 保活；
+                # 服务端也会定期发送应用层 ping，避免反向代理读超时断开。
+                async with session.ws_connect(
+                    ws_url,
+                    headers=headers,
+                    heartbeat=20,
+                    autoping=True,
+                    timeout=15,
+                ) as ws:
                     runtime.ws = ws
                     runtime.status = "connected"
                     runtime.connected_at = now_text()
                     runtime.last_error = ""
-                    logger.info(f"[necorebot] connected to {runtime.name}: {ws_url}")
-                    if self.notify_connection_changes:
-                        await self._notify_system(runtime.name, f"✅ WebSocket 已连接：{runtime.name}")
+                    attempt = 0
+                    logger.info(f"[necorebot] connected {runtime.name} -> {ws_url}")
+                    await self._notify_state_change(runtime, "connected", f"✅ {runtime.name} 已连接")
 
                     heartbeat_task = asyncio.create_task(self._heartbeat_loop(runtime, ws))
                     try:
@@ -725,8 +735,7 @@ class NecoreWebSocketBridge(Star):
                 runtime.last_error = short_text(str(exc), 200)
                 runtime.status = "error"
                 logger.warning(f"[necorebot] websocket {runtime.name} error: {exc}")
-                if self.notify_connection_changes:
-                    await self._notify_system(runtime.name, f"⚠️ WebSocket 连接异常：{runtime.name}\n原因：{runtime.last_error}")
+                await self._notify_state_change(runtime, "error", f"⚠️ {runtime.name} 连接异常：{runtime.last_error}")
             finally:
                 runtime.ws = None
                 runtime.connected_at = ""
@@ -734,11 +743,25 @@ class NecoreWebSocketBridge(Star):
             if runtime.stop_event and runtime.stop_event.is_set():
                 break
 
+            attempt += 1
             runtime.reconnect_count += 1
             runtime.status = "reconnecting"
-            await asyncio.sleep(self.reconnect_interval_seconds)
+            delay = self._reconnect_delay(attempt)
+            logger.warning(f"[necorebot] {runtime.name} 将在 {delay:.0f}s 后重连（第 {attempt} 次）")
+            await asyncio.sleep(delay)
 
         runtime.status = "stopped"
+
+    async def _notify_state_change(self, runtime: WebSocketRuntime, state: str, message: str) -> None:
+        """连接状态变化通知：默认关闭；开启时同一来源 60s 内最多推送一次，防抖动刷屏。"""
+        if not self.notify_connection_changes:
+            return
+        now = time.monotonic()
+        last = self._last_state_notify.get(runtime.name, 0.0)
+        if now - last < MIN_STATE_NOTIFY_INTERVAL:
+            return
+        self._last_state_notify[runtime.name] = now
+        await self._dispatch_to_subscribers(runtime.name, message)
 
     async def _heartbeat_loop(self, runtime: WebSocketRuntime, ws: aiohttp.ClientWebSocketResponse) -> None:
         interval = as_int(runtime.config.get("heartbeat_interval_seconds"), self.heartbeat_interval_seconds, minimum=5)
@@ -792,6 +815,10 @@ class NecoreWebSocketBridge(Star):
         )
 
         message = self._format_update_message(runtime.name, payload)
+        if not message:
+            logger.info(f"[necorebot] event {event_name} from {runtime.name} has no chat message, skipped")
+            return
+
         sent_count = await self._dispatch_to_subscribers(runtime.name, message)
 
         logger.info(
@@ -810,57 +837,66 @@ class NecoreWebSocketBridge(Star):
             article_id = data.get("id") or data.get("ID") or ""
             category = data.get("category") or "未分类"
 
-            parts = [
-                f"title={short_text(title, 80)}",
-                f"category={category}",
-            ]
-
+            parts = [f"title={short_text(title, 80)}", f"category={category}"]
             if article_id:
                 parts.append(f"id={article_id}")
-
             return ", ".join(parts)
+
+        if event_name == "server_updated":
+            name = data.get("name") or "未命名服务器"
+            action = data.get("action") or "update"
+            return f"action={action}, name={short_text(name, 60)}"
 
         return short_text(json.dumps(payload, ensure_ascii=False), 300)
 
     def _format_update_message(self, source: str, payload: Dict[str, Any]) -> str:
+        """
+        生成推送到群聊的消息。返回空字符串表示该事件不产生群消息。
+        完整事件细节由调用方写入控制台日志。
+        """
         event_name = str(payload.get("event") or payload.get("type") or "update")
         data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
 
         if event_name == "article_updated":
             title = data.get("title") or "未命名文章"
             brief = data.get("brief") or ""
-            category = data.get("category") or "未分类"
-            author = data.get("author") or "未知"
-            date = data.get("date") or ""
+            category = data.get("category") or ""
             article_id = data.get("id") or ""
 
-            lines = [
-                "📰 necore 内容更新",
-                "━━━━━━━━━━━━",
-                f"来源：{source}",
-                f"类型：文章更新",
-                f"标题：{title}",
-                f"分类：{category}",
-                f"作者：{author}",
-            ]
-            if date:
-                lines.append(f"日期：{date}")
-            if article_id:
-                lines.append(f"ID：{article_id}")
+            category_name = CATEGORY_NAMES.get(category, category or "文章")
+            lines = [f"📰 新{category_name}《{short_text(title, 50)}》"]
             if brief:
-                lines.extend(["", f"简介：{short_text(brief, 180)}"])
+                lines.append(short_text(brief, 80))
+            if article_id:
+                lines.append(f"🔗 {self.website_base_url}/news/detail/{article_id}")
             return "\n".join(lines)
 
-        lines = [
-            "🔔 necore 更新通知",
-            "━━━━━━━━━━━━",
-            f"来源：{source}",
-            f"事件：{event_name}",
-            f"时间：{now_text()}",
-        ]
+        if event_name == "server_updated":
+            name = data.get("name") or "未命名服务器"
+            action = str(data.get("action") or "update")
+            action_text = {
+                "create": "🖥 新服务器上线",
+                "delete": "🖥 服务器下线",
+                "update": "🖥 服务器信息更新",
+            }.get(action, "🖥 服务器更新")
+
+            lines = [f"{action_text}：{short_text(name, 50)}"]
+            if action != "delete":
+                description = data.get("description") or ""
+                if description:
+                    lines.append(short_text(description, 60))
+            lines.append(f"🔗 {self.website_base_url}/list")
+            return "\n".join(lines)
+
+        # 未知事件：默认不打扰群聊，调试时可通过配置附带原始 JSON。
         if self.include_raw_json_for_unknown_events:
-            lines.extend(["", short_text(json.dumps(payload, ensure_ascii=False), 800)])
-        return "\n".join(lines)
+            return "\n".join(
+                [
+                    f"🔔 未知事件：{event_name}",
+                    short_text(json.dumps(payload, ensure_ascii=False), 800),
+                ]
+            )
+        return ""
 
     async def _dispatch_to_subscribers(self, source: str, message: str) -> int:
         subscriptions = self._get_subscriptions()
@@ -879,16 +915,10 @@ class NecoreWebSocketBridge(Star):
             tasks.append(self._safe_send(origin, message))
 
         if not tasks:
-            logger.info(
-                f"[necorebot] no subscriber matched source={source}; "
-                f"message will not be sent"
-            )
+            logger.info(f"[necorebot] no subscriber matched source={source}; message will not be sent")
             return 0
 
-        logger.info(
-            f"[necorebot] dispatching message from source={source} "
-            f"to {len(target_origins)} subscriber(s)"
-        )
+        logger.info(f"[necorebot] dispatching message from source={source} to {len(target_origins)} subscriber(s)")
 
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -903,15 +933,7 @@ class NecoreWebSocketBridge(Star):
             else:
                 logger.warning(f"[necorebot] failed to send message to {origin}")
 
-        logger.info(
-            f"[necorebot] dispatch finished: "
-            f"source={source}, success={success_count}, total={len(target_origins)}"
-        )
-
         return success_count
-
-    async def _notify_system(self, source: str, message: str) -> None:
-        await self._dispatch_to_subscribers(source, message)
 
     async def _safe_send(self, unified_msg_origin: str, text: str) -> bool:
         try:
@@ -937,65 +959,62 @@ class NecoreWebSocketBridge(Star):
             index = lowered.index(subcommand)
             return parts[index + 1 :]
 
-        # 兜底：/necorebot status 这种情况下，去掉命令头。
         if lowered[0] in {"necorebot", "nbot"}:
             return parts[1:]
         return parts
 
     def _status_text(self) -> str:
         if not self.runtimes:
-            return "⚠️ 当前没有可用 WebSocket 配置。请在插件配置的 websockets_json 中添加连接。"
+            return "⚠️ 未配置任何 WebSocket。请检查插件配置 websockets_json。"
 
-        lines = ["📡 necore WebSocket 状态", "━━━━━━━━━━━━"]
+        icons = {
+            "connected": "🟢",
+            "connecting": "🟡",
+            "reconnecting": "🟠",
+            "error": "🔴",
+            "stopped": "⚪",
+        }
+        lines = ["📡 连接状态"]
         for name, runtime in self.runtimes.items():
-            cfg = runtime.config
-            icon = {
-                "connected": "🟢",
-                "connecting": "🟡",
-                "reconnecting": "🟠",
-                "error": "🔴",
-                "stopped": "⚪",
-            }.get(runtime.status, "⚪")
-            enabled_text = "启用" if cfg.get("enabled", True) else "禁用"
-            lines.extend(
-                [
-                    f"{icon} {name}",
-                    f"  状态：{runtime.status}｜配置：{enabled_text}",
-                    f"  标识：{cfg.get('identifier', '-')}",
-                    f"  地址：{self._build_ws_url(runtime)}",
-                    f"  已连接：{runtime.connected_at or '-'}",
-                    f"  最近消息：{runtime.last_message_at or '-'}",
-                    f"  最近心跳：{runtime.last_heartbeat_at or '-'}",
-                    f"  重连次数：{runtime.reconnect_count}",
-                ]
-            )
-            if runtime.last_error:
-                lines.append(f"  最近错误：{runtime.last_error}")
+            status = runtime.status
+            reconnect = f"｜重连{runtime.reconnect_count}次" if runtime.reconnect_count else ""
+            lines.append(f"{icons.get(status, '⚪')} {name}｜{status}{reconnect}")
         return "\n".join(lines)
 
+    def _log_status_detail(self) -> None:
+        """完整连接状态写入控制台，群内只保留摘要。"""
+        if not self.runtimes:
+            logger.info("[necorebot] status: no websocket configured")
+            return
+        for name, runtime in self.runtimes.items():
+            cfg = runtime.config
+            logger.info(
+                f"[necorebot] status {name}: "
+                f"state={runtime.status}, enabled={cfg.get('enabled', True)}, "
+                f"identifier={cfg.get('identifier', '-')}, "
+                f"url={self._build_ws_url(runtime)}, "
+                f"connected_at={runtime.connected_at or '-'}, "
+                f"last_message_at={runtime.last_message_at or '-'}, "
+                f"last_heartbeat_at={runtime.last_heartbeat_at or '-'}, "
+                f"reconnect_count={runtime.reconnect_count}, "
+                f"last_error={runtime.last_error or '-'}"
+            )
+
     def _help_text(self) -> str:
-        return "\n".join(
-            [
-                "🤖 necorebot 使用帮助",
-                "━━━━━━━━━━━━",
-                "订阅当前群/私聊：",
-                "  /necorebot sub on [来源|all]",
-                "  /necorebot sub off [来源|all]",
-                "  /necorebot sub status",
-                "",
-                "连接管理：",
-                "  /necorebot status",
-                "  /necorebot connect <来源|all>",
-                "  /necorebot disconnect <来源|all>",
-                "  /necorebot reload",
-                "",
-                "订阅总览：",
-                "  /necorebot subscribers",
-                "  /necorebot store",
-                "",
-                f"当前来源：{', '.join(self._source_names()) or '暂无'}",
-            ]
-        )
+        lines = [
+            "🤖 necorebot 帮助",
+            "━━━━━━━━━━━━",
+            "/necorebot sub on [来源]   订阅当前会话",
+            "/necorebot sub off [来源]   取消订阅",
+            "/necorebot sub status      查看订阅",
+            "/necorebot status          连接状态",
+            "/necorebot connect|disconnect [来源|all]",
+            "/necorebot reload          重载配置",
+            "",
+            f"当前来源：{', '.join(self._source_names()) or '暂无'}",
+            "详细状态见 AstrBot 控制台日志。",
+        ]
+        return "\n".join(lines)
 
     async def terminate(self):
         """AstrBot unload hook."""
